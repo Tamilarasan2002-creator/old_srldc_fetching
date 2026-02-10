@@ -1,0 +1,9 @@
+requests
+urllib3
+pdfplumber
+ocrmypdf
+pillow
+pdf2image
+opencv-python
+paddleocr
+paddlepaddle
