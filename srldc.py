@@ -9,7 +9,6 @@ from urllib3.util.ssl_ import create_urllib3_context
 import pdfplumber
 import re
 import shutil
-
 from pdf2image import convert_from_path
 import pytesseract
 import mysql.connector
@@ -44,26 +43,17 @@ COLUMNS_3B_OLD = [
     "avg_mw"
 ]
 
-COLUMNS_3B_NEW = [
-    "station",
-    "installed_capacity_mw",
-    "peak_1900_mw",
-    "offpeak_0300_mw",
-    "day_peak_mw",
-    "day_peak_hrs",
-    "min_generation_mw",
-    "min_generation_hrs",
-    "day_energy_gross_mu",
-    "day_energy_net_mu",
-    "avg_mw"
-]
-
 # ======================================================
-# CLEAN VALUE
+# CLEAN VALUE (FIXED)
 # ======================================================
 def clean_value(v):
-    if v in ("", "--", None):
+    if v is None:
         return None
+    if isinstance(v, str):
+        v = v.strip()
+        if v in ("", "-", "--"):
+            return None
+        v = v.replace(",", "")
     return v
 
 # ======================================================
@@ -120,10 +110,55 @@ def download_psp_reports(start_date_str, end_date_str=None):
     return downloaded
 
 # ======================================================
-# OLD PATTERN (FIXED HEADER CONDITION ONLY)
+# OLD PATTERN (UNCHANGED)
 # ======================================================
 def extract_table_3B_old(pdf_path):
     central, jv = [], []
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+        section = None
+        for table in tables:
+            for row in table:
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row).upper()
+
+                if ("19:00HRS" in joined or "20:00HRS" in joined) and "PEAK" in joined:
+                    continue
+
+                if "CENTRAL SECTOR" in joined and "ISGS" in joined:
+                    section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in joined:
+                    section = "JV"
+                    continue
+
+                if "TOTAL ISGS" in joined:
+                    section = None
+                    continue
+
+                if "TOTAL JV" in joined:
+                    section = None
+                    continue
+
+                if section == "CENTRAL" and len(row) == len(COLUMNS_3B_OLD):
+                    data = dict(zip(COLUMNS_3B_OLD, row))
+                    data["day_energy_net_mu"] = data.pop("day_energy_mu")
+                    central.append(data)
+
+                elif section == "JV" and len(row) == len(COLUMNS_3B_OLD):
+                    data = dict(zip(COLUMNS_3B_OLD, row))
+                    data["day_energy_net_mu"] = data.pop("day_energy_mu")
+                    jv.append(data)
+
+    return central, jv
+
+def extract_table_3B_pattern3(pdf_path):
+    central = []
+    jv = []
 
     with pdfplumber.open(pdf_path) as pdf:
         if len(pdf.pages) < 3:
@@ -132,119 +167,1446 @@ def extract_table_3B_old(pdf_path):
         page = pdf.pages[2]
         tables = page.extract_tables()
 
-        section = None
-        central_done = False
-        jv_done = False
+        inside_3b = False
+        current_section = None
 
         for table in tables:
             for row in table:
+                if not row:
+                    continue
+
                 row = [c.strip() if c else "" for c in row]
-                joined = " ".join(row).upper()
+                text = " ".join(row).strip()
+                upper = text.upper()
+                normalized = upper.replace(" ", "").replace("_", "")
 
-                # -------------------------------
-                # HEADER NORMALIZATION FIX
-                # -------------------------------
-                if ("19:00HRS" in joined or "20:00HRS" in joined) and "PEAK" in joined:
+                # --------------------------------------------------
+                # ENTER 3(B)
+                # --------------------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
                     continue
 
-                # START SECTIONS
-                if not central_done and "CENTRAL SECTOR" in joined and "ISGS" in joined:
-                    section = "CENTRAL"
+                if not inside_3b:
                     continue
 
-                if not jv_done and "JOINT VENTURE" in joined:
-                    section = "JV"
+                # --------------------------------------------------
+                # STOP BEFORE IPP SECTION
+                # --------------------------------------------------
+                if "IPPUNDEROPENACCESS" in normalized:
+                    return central, jv
+
+                # --------------------------------------------------
+                # SECTION SWITCH
+                # --------------------------------------------------
+                if normalized == "ISGS":
+                    current_section = "CENTRAL"
                     continue
 
-                # END CENTRAL
-                if section == "CENTRAL" and "TOTAL ISGS" in joined:
-                    data = dict(zip(COLUMNS_3B_OLD, row))
-                    data["day_energy_net_mu"] = data.pop("day_energy_mu")
-                    central.append(data)
-                    central_done = True
-                    section = None
+                if "JOINTVENTURE" in normalized:
+                    current_section = "JV"
                     continue
 
-                # END JV
-                if section == "JV" and "TOTAL JV" in joined:
-                    data = dict(zip(COLUMNS_3B_OLD, row))
-                    data["day_energy_net_mu"] = data.pop("day_energy_mu")
+                # --------------------------------------------------
+                # SKIP HEADER ROWS
+                # --------------------------------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                ):
+                    continue
+
+                if current_section not in ("CENTRAL", "JV"):
+                    continue
+
+                # --------------------------------------------------
+                # CLEAN EMPTY CELLS
+                # --------------------------------------------------
+                row = [r for r in row if r != ""]
+
+                if not row or not row[0]:
+                    continue
+
+                # --------------------------------------------------
+                # HANDLE TOTAL JOINT_VENTURE (IMPORTANT FIX)
+                # --------------------------------------------------
+                if "TOTALJOINTVENTURE" in normalized:
+                    day_energy_net = row[-2] if len(row) >= 2 else ""
+                    avg_mw = row[-1] if len(row) >= 1 else ""
+
+                    data = {
+                        "station": row[0],
+                        "installed_capacity_mw": row[1] if len(row) > 1 else "",
+                        "peak_1900_mw": row[2] if len(row) > 2 else "",
+                        "offpeak_0300_mw": row[3] if len(row) > 3 else "",
+                        "day_peak_mw": row[4] if len(row) > 4 else "",
+                        "day_peak_hrs": row[5] if len(row) > 5 else "",
+                        "day_energy_net_mu": day_energy_net,
+                        "avg_mw": avg_mw,
+                    }
+
                     jv.append(data)
-                    jv_done = True
-                    section = None
+                    return central, jv  # STOP AFTER THIS
+
+                # --------------------------------------------------
+                # REQUIRE MINIMUM COLUMNS
+                # --------------------------------------------------
+                if len(row) < 8:
                     continue
 
-                # COLLECT ROWS
-                if section == "CENTRAL" and not central_done and len(row) == len(COLUMNS_3B_OLD):
-                    data = dict(zip(COLUMNS_3B_OLD, row))
-                    data["day_energy_net_mu"] = data.pop("day_energy_mu")
+                # --------------------------------------------------
+                # HANDLE BOTH COLUMN FORMATS
+                # --------------------------------------------------
+                if len(row) == 8:
+                    day_energy_net = row[6]
+                    avg_mw = row[7]
+                else:
+                    day_energy_net = row[-2]
+                    avg_mw = row[-1]
+
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1],
+                    "peak_1900_mw": row[2],
+                    "offpeak_0300_mw": row[3],
+                    "day_peak_mw": row[4],
+                    "day_peak_hrs": row[5],
+                    "day_energy_net_mu": day_energy_net,
+                    "avg_mw": avg_mw,
+                }
+
+                if current_section == "CENTRAL":
                     central.append(data)
 
-                elif section == "JV" and not jv_done and len(row) == len(COLUMNS_3B_OLD):
-                    data = dict(zip(COLUMNS_3B_OLD, row))
-                    data["day_energy_net_mu"] = data.pop("day_energy_mu")
+                elif current_section == "JV":
                     jv.append(data)
 
-                if central_done and jv_done:
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        inside_3b = False
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                text = " ".join(row).strip()
+                upper = text.upper()
+                normalized = upper.replace(" ", "").replace("_", "")
+
+                # --------------------------------------------------
+                # ENTER 3(B)
+                # --------------------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                # --------------------------------------------------
+                # STOP BEFORE IPP
+                # --------------------------------------------------
+                if "IPPUNDEROPENACCESS" in normalized:
+                    return central, jv
+
+                # --------------------------------------------------
+                # SECTION SWITCHING
+                # --------------------------------------------------
+                if normalized == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINTVENTURE" in normalized:
+                    current_section = "JV"
+                    continue
+
+                # --------------------------------------------------
+                # HANDLE TOTAL STOP FOR JV
+                # --------------------------------------------------
+                if "TOTALJOINTVENTURE" in normalized:
+                    # include this row before stopping
+                    include_total = True
+                else:
+                    include_total = False
+
+                # --------------------------------------------------
+                # SKIP HEADERS
+                # --------------------------------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                ):
+                    continue
+
+                if current_section not in ("CENTRAL", "JV"):
+                    continue
+
+                # --------------------------------------------------
+                # CLEAN EMPTY CELLS
+                # --------------------------------------------------
+                row = [r for r in row if r != ""]
+
+                if len(row) < 8:
+                    continue
+
+                if not row[0]:
+                    continue
+
+                # --------------------------------------------------
+                # HANDLE BOTH 8 & 9 COLUMN FORMATS
+                # --------------------------------------------------
+                if len(row) == 8:
+                    day_energy_net = row[6]
+                    avg_mw = row[7]
+                else:
+                    day_energy_net = row[-2]
+                    avg_mw = row[-1]
+
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1],
+                    "peak_1900_mw": row[2],
+                    "offpeak_0300_mw": row[3],
+                    "day_peak_mw": row[4],
+                    "day_peak_hrs": row[5],
+                    "day_energy_net_mu": day_energy_net,
+                    "avg_mw": avg_mw,
+                }
+
+                # --------------------------------------------------
+                # ADD DATA
+                # --------------------------------------------------
+                if current_section == "CENTRAL":
+                    central.append(data)
+
+                elif current_section == "JV":
+                    jv.append(data)
+
+                # --------------------------------------------------
+                # STOP AFTER TOTAL JOINT_VENTURE
+                # --------------------------------------------------
+                if include_total:
                     return central, jv
 
     return central, jv
 
-# ======================================================
-# OCR + NEW PATTERN (UNCHANGED)
-# ======================================================
-def ocr_pages_4_to_6(pdf_path):
-    lines = []
-    images = convert_from_path(pdf_path, dpi=300, first_page=4, last_page=6)
-    for img in images:
-        text = pytesseract.image_to_string(img, config="--psm 6")
-        for l in text.splitlines():
-            if l.strip():
-                lines.append(l.strip())
-    return lines
+    central = []
+    jv = []
 
-def extract_block(lines, start_keys, end_keys):
-    block, grab = [], False
-    for line in lines:
-        norm = re.sub(r"[^A-Z0-9]", "", line.upper())
-        if not grab and any(k in norm for k in start_keys):
-            grab = True
-            continue
-        if grab:
-            block.append(line)
-        if grab and any(k in norm for k in end_keys):
-            break
-    return block
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
 
-def extract_table_3B_new(pdf_path):
-    lines = ocr_pages_4_to_6(pdf_path)
+        page = pdf.pages[2]
+        tables = page.extract_tables()
 
-    central_lines = extract_block(lines, ["3B", "ISGS"], ["TOTALISGS"])
-    jv_lines = extract_block(lines, ["JOINTVENTURE"], ["TOTALJV"])
+        inside_3b = False
+        current_section = None
 
-    def parse(lines):
-        rows = []
-        for l in lines:
-            nums = re.findall(r"\d+:\d+|\d+\.\d+|\d+", l)
-            if len(nums) < 10:
-                continue
-            station = l.split(nums[0])[0].strip()
-            rows.append({
-                "station": station,
-                "installed_capacity_mw": nums[0],
-                "peak_1900_mw": nums[1],
-                "offpeak_0300_mw": nums[2],
-                "day_peak_mw": nums[3],
-                "day_peak_hrs": nums[4],
-                "min_generation_mw": nums[5],
-                "min_generation_hrs": nums[6],
-                "day_energy_gross_mu": nums[7],
-                "day_energy_net_mu": nums[8],
-                "avg_mw": nums[9],
-            })
-        return rows
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
 
-    return parse(central_lines), parse(jv_lines)
+                row = [c.strip() if c else "" for c in row]
+                text = " ".join(row).strip()
+                upper = text.upper()
+                normalized = upper.replace(" ", "").replace("_", "")
+
+                # --------------------------------------------------
+                # ENTER 3(B) SECTION
+                # --------------------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                # --------------------------------------------------
+                # STOP BEFORE IPP SECTION
+                # --------------------------------------------------
+                if "IPPUNDEROPENACCESS" in normalized:
+                    return central, jv
+
+                # --------------------------------------------------
+                # SECTION SWITCHING (ROBUST)
+                # --------------------------------------------------
+                if normalized == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINTVENTURE" in normalized:
+                    current_section = "JV"
+                    continue
+
+                # --------------------------------------------------
+                # STRICT STOP CONDITIONS
+                # --------------------------------------------------
+                if "TOTALISGS" in normalized:
+                    current_section = None
+                    continue
+
+                if "TOTALJOINTVENTURE" in normalized or "TOTALJOINT" in normalized:
+                    return central, jv
+
+                # --------------------------------------------------
+                # SKIP HEADERS & TOTAL ROWS
+                # --------------------------------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                    or normalized.startswith("TOTAL")
+                ):
+                    continue
+
+                if current_section not in ("CENTRAL", "JV"):
+                    continue
+
+                # --------------------------------------------------
+                # CLEAN EMPTY CELLS
+                # --------------------------------------------------
+                row = [r for r in row if r != ""]
+
+                if len(row) < 8:
+                    continue
+
+                if not row[0]:
+                    continue
+
+                # --------------------------------------------------
+                # HANDLE BOTH 8 & 9 COLUMN FORMATS
+                # --------------------------------------------------
+                if len(row) == 8:
+                    day_energy_net = row[6]
+                    avg_mw = row[7]
+                else:
+                    day_energy_net = row[-2]
+                    avg_mw = row[-1]
+
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1],
+                    "peak_1900_mw": row[2],
+                    "offpeak_0300_mw": row[3],
+                    "day_peak_mw": row[4],
+                    "day_peak_hrs": row[5],
+                    "day_energy_net_mu": day_energy_net,
+                    "avg_mw": avg_mw,
+                }
+
+                if current_section == "CENTRAL":
+                    central.append(data)
+
+                elif current_section == "JV":
+                    jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        inside_3b = False
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                text = " ".join(row).strip()
+                upper = text.upper()
+
+                # --------------------------------------------------
+                # ENTER ONLY 3(B) SECTION
+                # --------------------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                # --------------------------------------------------
+                # STOP COMPLETELY BEFORE IPP SECTION
+                # --------------------------------------------------
+                if "IPP UNDER OPEN ACCESS" in upper:
+                    return central, jv
+
+                # --------------------------------------------------
+                # SECTION SWITCHING
+                # --------------------------------------------------
+                if upper == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in upper:
+                    current_section = "JV"
+                    continue
+
+                # --------------------------------------------------
+                # STRICT STOP CONDITIONS
+                # --------------------------------------------------
+                if "TOTAL ISGS" in upper:
+                    current_section = None
+                    continue
+
+                if "TOTAL JOINT_VENTURE" in upper or "TOTAL JOINT VENTURE" in upper:
+                    return central, jv  # HARD STOP
+
+                # --------------------------------------------------
+                # SKIP HEADERS
+                # --------------------------------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                    or upper.startswith("TOTAL")
+                ):
+                    continue
+
+                # --------------------------------------------------
+                # MUST BE INSIDE VALID SECTION
+                # --------------------------------------------------
+                if current_section not in ("CENTRAL", "JV"):
+                    continue
+
+                # --------------------------------------------------
+                # CLEAN EMPTY CELLS
+                # --------------------------------------------------
+                row = [r for r in row if r != ""]
+
+                # Require at least 8 columns
+                if len(row) < 8:
+                    continue
+
+                if not row[0]:
+                    continue
+
+                # --------------------------------------------------
+                # HANDLE BOTH FORMATS (8 or 9 columns)
+                # --------------------------------------------------
+                if len(row) == 8:
+                    day_energy_net = row[6]
+                    avg_mw = row[7]
+                else:
+                    day_energy_net = row[-2]
+                    avg_mw = row[-1]
+
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1],
+                    "peak_1900_mw": row[2],
+                    "offpeak_0300_mw": row[3],
+                    "day_peak_mw": row[4],
+                    "day_peak_hrs": row[5],
+                    "day_energy_net_mu": day_energy_net,
+                    "avg_mw": avg_mw,
+                }
+
+                if current_section == "CENTRAL":
+                    central.append(data)
+
+                elif current_section == "JV":
+                    jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        inside_3b = False
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row)
+                upper = joined.upper()
+
+                # ------------------------------------------------
+                # ENTER 3(B) SECTION
+                # ------------------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                # ------------------------------------------------
+                # HARD STOP BEFORE IPP SECTION
+                # ------------------------------------------------
+                if "IPP UNDER OPEN ACCESS" in upper:
+                    return central, jv
+
+                # ------------------------------------------------
+                # SECTION SWITCHING
+                # ------------------------------------------------
+                if upper.strip() == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in upper:
+                    current_section = "JV"
+                    continue
+
+                # ------------------------------------------------
+                # STRICT STOP CONDITIONS
+                # ------------------------------------------------
+                if "TOTAL ISGS" in upper:
+                    current_section = None
+                    continue
+
+                if "TOTAL JOINT" in upper:
+                    return central, jv  # STOP COMPLETELY
+
+                # ------------------------------------------------
+                # SKIP HEADERS & TOTAL ROWS
+                # ------------------------------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                    or upper.startswith("TOTAL")
+                ):
+                    continue
+
+                if current_section not in ("CENTRAL", "JV"):
+                    continue
+
+                # ------------------------------------------------
+                # REMOVE EMPTY CELLS
+                # ------------------------------------------------
+                row = [r for r in row if r != ""]
+
+                if len(row) < 8:
+                    continue
+
+                if not row[0]:
+                    continue
+
+                # ------------------------------------------------
+                # HANDLE BOTH 8 & 9 COLUMN FORMATS
+                # ------------------------------------------------
+                if len(row) == 8:
+                    day_energy_net = row[6]
+                    avg_mw = row[7]
+                else:
+                    day_energy_net = row[-2]
+                    avg_mw = row[-1]
+
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1],
+                    "peak_1900_mw": row[2],
+                    "offpeak_0300_mw": row[3],
+                    "day_peak_mw": row[4],
+                    "day_peak_hrs": row[5],
+                    "day_energy_net_mu": day_energy_net,
+                    "avg_mw": avg_mw,
+                }
+
+                if current_section == "CENTRAL":
+                    central.append(data)
+                elif current_section == "JV":
+                    jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        inside_3b = False
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row)
+                upper = joined.upper()
+
+                # -----------------------------------------
+                # ENTER 3(B) SECTION
+                # -----------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                # -----------------------------------------
+                # HARD STOP
+                # -----------------------------------------
+                if "IPP UNDER OPEN ACCESS" in upper:
+                    return central, jv
+
+                # -----------------------------------------
+                # SECTION SWITCH
+                # -----------------------------------------
+                if upper.strip() == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in upper:
+                    current_section = "JV"
+                    continue
+
+                # -----------------------------------------
+                # SKIP HEADERS
+                # -----------------------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                    or upper.startswith("TOTAL")
+                ):
+                    continue
+
+                if current_section not in ("CENTRAL", "JV"):
+                    continue
+
+                # -----------------------------------------
+                # REMOVE EMPTY CELLS (important)
+                # -----------------------------------------
+                row = [r for r in row if r != ""]
+
+                if len(row) < 8:
+                    continue
+
+                if not row[0]:
+                    continue
+
+                # =========================================
+                # 🔥 HANDLE BOTH FORMATS
+                # =========================================
+
+                if len(row) == 8:
+                    # Only net available
+                    day_energy_gross = None
+                    day_energy_net = row[6]
+                    avg_mw = row[7]
+
+                elif len(row) >= 9:
+                    # Gross + Net available
+                    day_energy_gross = row[-3]
+                    day_energy_net = row[-2]
+                    avg_mw = row[-1]
+
+
+                else:
+                    continue
+
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1],
+                    "peak_1900_mw": row[2],
+                    "offpeak_0300_mw": row[3],
+                    "day_peak_mw": row[4],
+                    "day_peak_hrs": row[5],
+                    "day_energy_gross_mu": day_energy_gross,
+                    "day_energy_net_mu": day_energy_net,
+                    "avg_mw": avg_mw,
+                }
+
+
+                if current_section == "CENTRAL":
+                    central.append(data)
+                else:
+                    jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row).strip()
+                upper = joined.upper()
+                normalized = upper.replace(" ", "")
+
+                # ===============================
+                # SECTION SWITCH
+                # ===============================
+                if normalized == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if normalized == "JOINTVENTURE":
+                    current_section = "JV"
+                    continue
+
+                # ===============================
+                # HARD STOP AFTER TOTAL JOINT_VENTURE
+                # ===============================
+                if "TOTALJOINT" in normalized:
+                    if current_section == "JV" and len(row) == 8:
+                        jv.append({
+                            "station": row[0],
+                            "installed_capacity_mw": row[1],
+                            "peak_1900_mw": row[2],
+                            "offpeak_0300_mw": row[3],
+                            "day_peak_mw": row[4],
+                            "day_peak_hrs": row[5],
+                            "day_energy_net_mu": row[6],
+                            "avg_mw": row[7],
+                        })
+                    return central, jv
+
+                # ===============================
+                # SKIP HEADERS ONLY
+                # ===============================
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                ):
+                    continue
+
+                # ✅ Flexible column handling (FIX for 26-08-2022)
+                if len(row) < 8:
+                    continue
+
+                # If extra column exists (9 or more), trim it
+                if len(row) > 8:
+                    row = row[:8]
+
+                if not row[0]:
+                    continue
+
+
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1],
+                    "peak_1900_mw": row[2],
+                    "offpeak_0300_mw": row[3],
+                    "day_peak_mw": row[4],
+                    "day_peak_hrs": row[5],
+                    "day_energy_net_mu": row[6],
+                    "avg_mw": row[7],
+                }
+
+                # ===============================
+                # STORE CENTRAL (INCLUDING TOTALS)
+                # ===============================
+                if current_section == "CENTRAL":
+                    central.append(data)
+
+                # ===============================
+                # STORE JV (INCLUDING TOTAL THERMAL)
+                # ===============================
+                elif current_section == "JV":
+                    jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row).strip()
+                upper = joined.upper()
+                normalized = upper.replace(" ", "")
+
+                # ===============================
+                # SECTION SWITCH (FIXED)
+                # ===============================
+                if normalized == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if normalized == "JOINTVENTURE":
+                    current_section = "JV"
+                    continue
+
+                # ===============================
+                # SECTION STOP
+                # ===============================
+                if "TOTALISGS" in normalized:
+                    current_section = None
+                    continue
+
+                if "TOTALJOINT" in normalized:
+                    current_section = None
+                    return central, jv  # HARD STOP
+
+                if "IPPUNDEROPENACCESS" in normalized:
+                    return central, jv
+
+                # ===============================
+                # SKIP HEADERS
+                # ===============================
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                    or upper.startswith("TOTAL")
+                ):
+                    continue
+
+                # ===============================
+                # STRICT ROW CHECK
+                # ===============================
+                # Remove empty cells (important for merged PDF columns)
+                row = [r.strip() for r in row if r and r.strip() != ""]
+
+                # Must have minimum required columns
+                if len(row) < 7:
+                    continue
+
+                if not row[0]:
+                    continue
+
+                # Detect time column (contains :)
+                hrs_value = None
+                for value in row:
+                    if ":" in value:
+                        hrs_value = value
+                        break
+
+                # Safe column mapping using position from end
+                data = {
+                    "station": row[0],
+                    "installed_capacity_mw": row[1] if len(row) > 1 else "",
+                    "peak_1900_mw": row[2] if len(row) > 2 else "",
+                    "offpeak_0300_mw": row[3] if len(row) > 3 else "",
+                    "day_peak_mw": row[4] if len(row) > 4 else "",
+                    "day_peak_hrs": hrs_value,
+                    "day_energy_net_mu": row[-2] if len(row) >= 2 else "",
+                    "avg_mw": row[-1] if len(row) >= 1 else "",
+                }
+
+
+                if current_section == "CENTRAL":
+                    central.append(data)
+
+                elif current_section == "JV":
+                    jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row).strip()
+                upper = joined.upper()
+
+                # -----------------------------
+                # SECTION START
+                # -----------------------------
+                if upper == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if upper == "JOINT VENTURE":
+                    current_section = "JV"
+                    continue
+
+                # -----------------------------
+                # SECTION STOP
+                # -----------------------------
+                if "TOTAL ISGS" in upper:
+                    current_section = None
+                    continue
+
+                if "TOTAL JOINT" in upper:
+                    current_section = None
+                    break
+
+                # -----------------------------
+                # SKIP HEADERS
+                # -----------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                    or upper.startswith("TOTAL")
+                ):
+                    continue
+
+                # -----------------------------
+                # STRICT ROW LENGTH CHECK
+                # -----------------------------
+                if len(row) != 8:
+                    continue
+
+                if not row[0]:
+                    continue
+
+                # -----------------------------
+                # ONLY ACCEPT VALID CENTRAL STATIONS
+                # -----------------------------
+                if current_section == "CENTRAL":
+
+                    # STOP if IPP section reached
+                    if "IPP" in upper:
+                        break
+
+                    central.append({
+                        "station": row[0],
+                        "installed_capacity_mw": row[1],
+                        "peak_1900_mw": row[2],
+                        "offpeak_0300_mw": row[3],
+                        "day_peak_mw": row[4],
+                        "day_peak_hrs": row[5],
+                        "day_energy_net_mu": row[6],
+                        "avg_mw": row[7],
+                    })
+
+                # -----------------------------
+                # ONLY ACCEPT JV STATIONS
+                # -----------------------------
+                elif current_section == "JV":
+
+                    jv.append({
+                        "station": row[0],
+                        "installed_capacity_mw": row[1],
+                        "peak_1900_mw": row[2],
+                        "offpeak_0300_mw": row[3],
+                        "day_peak_mw": row[4],
+                        "day_peak_hrs": row[5],
+                        "day_energy_net_mu": row[6],
+                        "avg_mw": row[7],
+                    })
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        current_section = None
+        inside_3b = False
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row).strip()
+                upper = joined.upper()
+
+                # ------------------------------------------
+                # ENTER 3(B) REGION
+                # ------------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                # ------------------------------------------
+                # STOP CONDITIONS (VERY IMPORTANT)
+                # ------------------------------------------
+                if "IPP UNDER OPEN ACCESS" in upper:
+                    return central, jv
+
+                if "TOTAL JOINT" in upper:
+                    return central, jv
+
+                # ------------------------------------------
+                # SECTION SWITCH
+                # ------------------------------------------
+                if "ISGS" in upper:
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in upper:
+                    current_section = "JV"
+                    continue
+
+                if "TOTAL ISGS" in upper:
+                    current_section = None
+                    continue
+
+                # ------------------------------------------
+                # SKIP UNWANTED ROWS
+                # ------------------------------------------
+                if (
+                    "STATION" in upper
+                    or "CAPACITY" in upper
+                    or "PEAK MW" in upper
+                    or upper.startswith("TOTAL")
+                ):
+                    continue
+
+                # ------------------------------------------
+                # STRICT VALIDATION
+                # ------------------------------------------
+                if (
+                    current_section in ("CENTRAL", "JV")
+                    and len(row) == 8
+                    and row[0]
+                    and not row[0].upper().startswith("JOINT")
+                    and not row[0].upper().startswith("IPP")
+                ):
+
+                    data = {
+                        "station": row[0],
+                        "installed_capacity_mw": row[1],
+                        "peak_1900_mw": row[2],
+                        "offpeak_0300_mw": row[3],
+                        "day_peak_mw": row[4],
+                        "day_peak_hrs": row[5],
+                        "day_energy_net_mu": row[6],
+                        "avg_mw": row[7],
+                    }
+
+                    if current_section == "CENTRAL":
+                        central.append(data)
+                    elif current_section == "JV":
+                        jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        current_section = None
+        inside_3b = False
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row)
+                upper = joined.upper()
+
+                # --------------------------------------------------
+                # ENTER 3(B) SECTION
+                # --------------------------------------------------
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                # --------------------------------------------------
+                # HARD STOP CONDITIONS
+                # --------------------------------------------------
+                if "IPP UNDER OPEN ACCESS" in upper:
+                    return central, jv
+
+                if "TOTAL JOINT_VENTURE" in upper or "TOTAL JOINT VENTURE" in upper:
+                    return central, jv  # HARD STOP
+
+                # --------------------------------------------------
+                # SECTION SWITCHING
+                # --------------------------------------------------
+                if upper.strip() == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in upper:
+                    current_section = "JV"
+                    continue
+
+                if "TOTAL ISGS" in upper:
+                    current_section = None
+                    continue
+
+                # --------------------------------------------------
+                # SKIP HEADER ROWS
+                # --------------------------------------------------
+                if "STATION" in upper and "CAPACITY" in upper:
+                    continue
+
+                if "PEAK MW" in upper:
+                    continue
+
+                if upper.startswith("TOTAL"):
+                    continue
+
+                # --------------------------------------------------
+                # STRICT ROW VALIDATION
+                # --------------------------------------------------
+                if (
+                    current_section in ("CENTRAL", "JV")
+                    and len(row) == 8
+                    and row[0]
+                    and not upper.startswith("TOTAL")
+                ):
+                    data = {
+                        "station": row[0],
+                        "installed_capacity_mw": row[1],
+                        "peak_1900_mw": row[2],
+                        "offpeak_0300_mw": row[3],
+                        "day_peak_mw": row[4],
+                        "day_peak_hrs": row[5],
+                        "day_energy_net_mu": row[6],
+                        "avg_mw": row[7],
+                    }
+
+                    if current_section == "CENTRAL":
+                        central.append(data)
+
+                    elif current_section == "JV":
+                        jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+
+        words = page.extract_words()
+        y_position = None
+
+        # Find 3(B)
+        for w in words:
+            if "3(B)" in w["text"]:
+                y_position = float(w["top"])
+                break
+
+        if y_position is None:
+            return central, jv
+
+        cropped_page = page.crop((0, y_position, page.width, page.height))
+        tables = cropped_page.extract_tables()
+
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row).upper()
+
+                # ===============================
+                # CENTRAL START
+                # ===============================
+                if joined.strip() == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                # ===============================
+                # CENTRAL STOP
+                # ===============================
+                if "TOTAL ISGS" in joined:
+                    current_section = None
+                    continue
+
+                # ===============================
+                # JV START
+                # ===============================
+                if "JOINT VENTURE" in joined:
+                    current_section = "JV"
+                    continue
+
+                # ===============================
+                # JV STOP
+                # ===============================
+                if "TOTAL JOINT_VENTURE" in joined or "TOTAL JOINT VENTURE" in joined:
+                    current_section = None
+                    return central, jv  # HARD STOP HERE
+
+                # Skip headers
+                if "STATION" in joined and "CAPACITY" in joined:
+                    continue
+
+                if "PEAK MW" in joined:
+                    continue
+
+                if joined.startswith("TOTAL"):
+                    continue
+
+                # ===============================
+                # COLLECT DATA
+                # ===============================
+                if (
+                    current_section in ("CENTRAL", "JV")
+                    and len(row) == 8
+                    and row[0]
+                ):
+                    data = {
+                        "station": row[0],
+                        "installed_capacity_mw": row[1],
+                        "peak_1900_mw": row[2],
+                        "offpeak_0300_mw": row[3],
+                        "day_peak_mw": row[4],
+                        "day_peak_hrs": row[5],
+                        "day_energy_net_mu": row[6],
+                        "avg_mw": row[7],
+                    }
+
+                    if current_section == "CENTRAL":
+                        central.append(data)
+                    else:
+                        jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return central, jv
+
+        page = pdf.pages[2]
+
+        # -----------------------------------------
+        # STEP 1: FIND 3(B) TEXT POSITION
+        # -----------------------------------------
+        words = page.extract_words()
+        y_position = None
+
+        for w in words:
+            if "3(B)" in w["text"]:
+                y_position = float(w["top"])
+                break
+
+        if y_position is None:
+            return central, jv
+
+        # -----------------------------------------
+        # STEP 2: CROP PAGE BELOW 3(B)
+        # -----------------------------------------
+        cropped_page = page.crop((0, y_position, page.width, page.height))
+
+        tables = cropped_page.extract_tables()
+
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row).upper()
+
+                # STOP at IPP section
+                if "IPP UNDER OPEN ACCESS" in joined:
+                    return central, jv
+
+                # Section switch
+                if joined.strip() == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in joined:
+                    current_section = "JV"
+                    continue
+
+                # Skip headers
+                if "STATION" in joined and "CAPACITY" in joined:
+                    continue
+
+                if "PEAK MW" in joined:
+                    continue
+
+                if joined.startswith("TOTAL"):
+                    continue
+
+                # Collect valid rows
+                if (
+                    current_section in ("CENTRAL", "JV")
+                    and len(row) == 8
+                    and row[0]
+                ):
+                    data = {
+                        "station": row[0],
+                        "installed_capacity_mw": row[1],
+                        "peak_1900_mw": row[2],
+                        "offpeak_0300_mw": row[3],
+                        "day_peak_mw": row[4],
+                        "day_peak_hrs": row[5],
+                        "day_energy_net_mu": row[6],
+                        "avg_mw": row[7],
+                    }
+
+                    if current_section == "CENTRAL":
+                        central.append(data)
+                    else:
+                        jv.append(data)
+
+    return central, jv
+
+    central = []
+    jv = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) < 3:
+            return [], []
+
+        page = pdf.pages[2]
+        tables = page.extract_tables()
+
+        inside_3b = False
+        current_section = None
+
+        for table in tables:
+            for row in table:
+                if not row:
+                    continue
+
+                row = [c.strip() if c else "" for c in row]
+                joined = " ".join(row)
+                upper = joined.upper()
+
+                if "3(B)" in upper and "REGIONAL" in upper:
+                    inside_3b = True
+                    continue
+
+                if not inside_3b:
+                    continue
+
+                if "IPP UNDER OPEN ACCESS" in upper:
+                    return central, jv
+
+                if upper.strip() == "ISGS":
+                    current_section = "CENTRAL"
+                    continue
+
+                if "JOINT VENTURE" in upper:
+                    current_section = "JV"
+                    continue
+
+                if "STATION" in upper and "CAPACITY" in upper:
+                    continue
+
+                if "PEAK MW" in upper:
+                    continue
+
+                if upper.startswith("TOTAL"):
+                    continue
+
+                if (
+                    current_section in ("CENTRAL", "JV")
+                    and len(row) == 8
+                    and row[0]
+                ):
+                    data = {
+                        "station": row[0],
+                        "installed_capacity_mw": row[1],
+                        "peak_1900_mw": row[2],
+                        "offpeak_0300_mw": row[3],
+                        "day_peak_mw": row[4],
+                        "day_peak_hrs": row[5],
+                        "day_energy_net_mu": row[6],
+                        "avg_mw": row[7],
+                    }
+
+                    if current_section == "CENTRAL":
+                        central.append(data)
+                    else:
+                        jv.append(data)
+
+    return central, jv
 
 # ======================================================
 # AUTO DETECT
@@ -256,9 +1618,14 @@ def auto_extract(pdf_path):
         print("📄 OLD pattern detected")
         return central, jv
 
-    print("❌ OLD pattern failed")
-    print("🔍 Trying NEW pattern (OCR) ...")
-    return extract_table_3B_new(pdf_path)
+    print("🔍 Trying PATTERN 3 ...")
+    central, jv = extract_table_3B_pattern3(pdf_path)
+    if central or jv:
+        print("📄 PATTERN 3 detected")
+        return central, jv
+
+    print("❌ No pattern matched")
+    return [], []
 
 # ======================================================
 # SAVE JSON
@@ -273,13 +1640,29 @@ def save_json(pdf_file, central, jv):
 # ======================================================
 # PUSH TO MYSQL
 # ======================================================
+# ======================================================
+# PUSH TO MYSQL (UPDATED – DUPLICATE SAFE)
+# ======================================================
+# ======================================================
+# PUSH TO MYSQL (UPDATED – COLUMN ALIGNMENT FIXED)
+# ======================================================
+# ======================================================
+# PUSH TO MYSQL (FINAL CORRECT VERSION)
+# ======================================================
+# ======================================================
+# PUSH TO MYSQL (FINAL CLEAN VERSION)
+# ======================================================
+# ======================================================
+# PUSH TO MYSQL (FINAL WORKING VERSION)
+# ======================================================
 def push_to_mysql(report_date, central, jv):
     conn = mysql.connector.connect(**DB_CONFIG)
     cursor = conn.cursor()
 
     sql = """
-    INSERT INTO {table} (
-        report_date, station,
+    INSERT IGNORE INTO {table} (
+        report_date,
+        station,
         installed_capacity_mw,
         peak_1900_mw,
         offpeak_0300_mw,
@@ -291,17 +1674,6 @@ def push_to_mysql(report_date, central, jv):
         day_energy_net_mu,
         avg_mw
     ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-    ON DUPLICATE KEY UPDATE
-        installed_capacity_mw = VALUES(installed_capacity_mw),
-        peak_1900_mw = VALUES(peak_1900_mw),
-        offpeak_0300_mw = VALUES(offpeak_0300_mw),
-        day_peak_mw = VALUES(day_peak_mw),
-        day_peak_hrs = VALUES(day_peak_hrs),
-        min_generation_mw = VALUES(min_generation_mw),
-        min_generation_hrs = VALUES(min_generation_hrs),
-        day_energy_gross_mu = VALUES(day_energy_gross_mu),
-        day_energy_net_mu = VALUES(day_energy_net_mu),
-        avg_mw = VALUES(avg_mw)
     """
 
     def insert_rows(table, rows):
@@ -315,7 +1687,7 @@ def push_to_mysql(report_date, central, jv):
                 clean_value(r.get("day_peak_mw")),
                 clean_value(r.get("day_peak_hrs")),
                 clean_value(r.get("min_generation_mw")),
-                clean_value(r.get("min_generation_hrs")),
+                clean_value(r.get("min_generation_hrs")),  # ✅ fixed name
                 clean_value(r.get("day_energy_gross_mu")),
                 clean_value(r.get("day_energy_net_mu")),
                 clean_value(r.get("avg_mw")),
@@ -327,6 +1699,210 @@ def push_to_mysql(report_date, central, jv):
     conn.commit()
     cursor.close()
     conn.close()
+
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+
+    sql = """
+    INSERT IGNORE INTO {table} (
+        report_date,
+        station,
+        installed_capacity_mw,
+        peak_1900_mw,
+        offpeak_0300_mw,
+        day_peak_mw,
+        day_peak_hrs,
+        day_energy_net_mu,
+        avg_mw
+    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """
+
+    def insert_rows(table, rows):
+        for r in rows:
+            cursor.execute(sql.format(table=table), (
+                report_date,
+                r.get("station"),
+                clean_value(r.get("installed_capacity_mw")),
+                clean_value(r.get("peak_1900_mw")),
+                clean_value(r.get("offpeak_0300_mw")),
+                clean_value(r.get("day_peak_mw")),
+                clean_value(r.get("day_peak_hrs")),
+                clean_value(r.get("day_energy_net_mu")),
+                clean_value(r.get("avg_mw")),
+            ))
+
+    insert_rows("srldc_3b_central", central)
+    insert_rows("srldc_3b_jv", jv)
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+
+    sql = """
+    INSERT IGNORE INTO {table} (
+        report_date,
+        station,
+        installed_capacity_mw,
+        peak_1900_mw,
+        offpeak_0300_mw,
+        day_peak_mw,
+        day_peak_hrs,
+        day_energy_net_mu,
+        avg_mw
+    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """
+
+    def insert_rows(table, rows):
+        for r in rows:
+            cursor.execute(sql.format(table=table), (
+                report_date,
+                r.get("station"),
+                clean_value(r.get("installed_capacity_mw")),
+                clean_value(r.get("peak_1900_mw")),
+                clean_value(r.get("offpeak_0300_mw")),
+                clean_value(r.get("day_peak_mw")),
+                clean_value(r.get("day_peak_hrs")),
+                clean_value(r.get("day_energy_net_mu")),
+                clean_value(r.get("avg_mw")),
+            ))
+
+    insert_rows("srldc_3b_central", central)
+    insert_rows("srldc_3b_jv", jv)
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+
+    sql = """
+    INSERT IGNORE INTO {table} (
+        report_date,
+        station,
+        installed_capacity_mw,
+        peak_1900_mw,
+        offpeak_0300_mw,
+        day_peak_mw,
+        day_peak_hrs,
+        min_generation_mw,
+        min_generation_hrs,
+        day_energy_gross_mu,
+        day_energy_net_mu,
+        avg_mw
+    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """
+
+    def insert_rows(table, rows):
+        for r in rows:
+            cursor.execute(sql.format(table=table), (
+                report_date,
+                r.get("station"),
+                clean_value(r.get("installed_capacity_mw")),
+                clean_value(r.get("peak_1900_mw")),
+                clean_value(r.get("offpeak_0300_mw")),
+                clean_value(r.get("day_peak_mw")),
+                clean_value(r.get("day_peak_hrs")),
+                None,  # min_generation_mw (not in pattern 3)
+                None,  # min_generation_hrs (not in pattern 3)
+                None,  # day_energy_gross_mu (not in pattern 3)
+                clean_value(r.get("day_energy_net_mu")),
+                clean_value(r.get("avg_mw")),
+            ))
+
+    insert_rows("srldc_3b_central", central)
+    insert_rows("srldc_3b_jv", jv)
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+
+    # ✅ FULL COLUMN LIST MATCHING YOUR TABLE STRUCTURE
+    sql = """
+    INSERT IGNORE INTO {table} (
+        report_date,
+        station,
+        installed_capacity_mw,
+        peak_1900_mw,
+        offpeak_0300_mw,
+        day_peak_mw,
+        day_peak_hrs,
+        min_generation_mw,
+        min_generation_hrs,
+        day_energy_gross_mu,
+        day_energy_net_mu,
+        avg_mw
+    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """
+
+    def insert_rows(table, rows):
+        for r in rows:
+            cursor.execute(sql.format(table=table), (
+                report_date,
+                r.get("station"),
+                clean_value(r.get("installed_capacity_mw")),
+                clean_value(r.get("peak_1900_mw")),
+                clean_value(r.get("offpeak_0300_mw")),
+                clean_value(r.get("day_peak_mw")),
+                clean_value(r.get("day_peak_hrs")),
+                None,  # min_generation_mw (not present in pattern 3)
+                None,  # min_generation_hr (not present in pattern 3)
+                None,  # day_energy_gross_mu (not present in pattern 3)
+                clean_value(r.get("day_energy_net_mu")),
+                clean_value(r.get("avg_mw")),
+            ))
+
+    insert_rows("srldc_3b_central", central)
+    insert_rows("srldc_3b_jv", jv)
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor()
+
+    # ✅ UPDATED: INSERT IGNORE prevents duplicate crash
+    sql = """
+    INSERT IGNORE INTO {table} (
+        report_date, station,
+        installed_capacity_mw,
+        peak_1900_mw,
+        offpeak_0300_mw,
+        day_peak_mw,
+        day_peak_hrs,
+        day_energy_net_mu,
+        avg_mw
+    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """
+
+    def insert_rows(table, rows):
+        for r in rows:
+            cursor.execute(sql.format(table=table), (
+                report_date,
+                r.get("station"),
+                clean_value(r.get("installed_capacity_mw")),
+                clean_value(r.get("peak_1900_mw")),
+                clean_value(r.get("offpeak_0300_mw")),
+                clean_value(r.get("day_peak_mw")),
+                clean_value(r.get("day_peak_hrs")),
+                clean_value(r.get("day_energy_net_mu")),
+                clean_value(r.get("avg_mw")),
+            ))
+
+    insert_rows("srldc_3b_central", central)
+    insert_rows("srldc_3b_jv", jv)
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+
 
 # ======================================================
 # MAIN
